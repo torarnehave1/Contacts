@@ -219,3 +219,105 @@ export async function sendRapport(coachingId: number, report: ReportPayload, sam
   }
   throw new Error(String(data.feil || `Sending feilet (HTTP ${res.status}).`));
 }
+
+// ── Endre deltaker (vegvisr_endre_deltaker / vegvisr_hent_undervisere, 2026-12-09) ──
+
+export interface Underviser {
+  id: number;
+  navn: string;
+}
+
+export type EndreHva = 'pause' | 'utvid' | 'bytt' | 'forskning' | 'velkomst' | 'avmeld';
+
+export interface EndreParams {
+  deltakerId: number;
+  hva: EndreHva;
+  begrunnelse?: string;
+  fra?: string;
+  til?: string;
+  sluttdato?: string;
+  underviserId?: number;
+  avklart?: 0 | 1;
+}
+
+export type EndreResult =
+  | { kind: 'ok'; sluttdato?: string; underviser?: string; skjema?: string; epost?: string }
+  | { kind: 'godkjenning'; foresporselId: string };
+
+/** The CMS answered 400 krever_avklaring: nothing changed, the user must say cleared (1) or not (0). */
+export class KreverAvklaring extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'KreverAvklaring';
+  }
+}
+
+/** Read-only: active teachers, needed for "bytt underviser". */
+export async function fetchUndervisere(): Promise<Underviser[]> {
+  const res = await fetch(`${COACHING_BASE}/undervisere`, { headers: authHeaders() });
+  const data = await parseJson(res);
+  if (!res.ok || data.ok !== true || !Array.isArray(data.undervisere)) {
+    throw new Error(String(data.feil || `Kunne ikke hente undervisere (HTTP ${res.status}).`));
+  }
+  return data.undervisere as Underviser[];
+}
+
+/** Whole days from a to b (YYYY-MM-DD), b - a. */
+export function daysBetween(a: string, b: string): number {
+  return Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86400000);
+}
+
+/**
+ * More than two weeks of extra time must be cleared with Heine (pause > 14 days, pause without end date,
+ * extension > 14 days). The threshold is applied one day early so an off-by-one never skips the question;
+ * shorter changes ignore `avklart` in the CMS, so asking is harmless.
+ */
+export function needsClearance(hva: EndreHva, v: { fra?: string; til?: string; sluttdato?: string; nåværendeSluttdato?: string | null }): boolean {
+  if (hva === 'pause') return !v.til || (Boolean(v.fra) && daysBetween(v.fra as string, v.til) >= 13);
+  if (hva === 'utvid') return Boolean(v.sluttdato && v.nåværendeSluttdato) && daysBetween(v.nåværendeSluttdato as string, v.sluttdato as string) >= 13;
+  return false;
+}
+
+/** LIVE WRITE on a participant. forskning/velkomst e-mail the participant; avmeld unsubscribes. */
+export async function endreDeltaker(p: EndreParams): Promise<EndreResult> {
+  const body: Record<string, string | number> = { deltaker_id: p.deltakerId, hva: p.hva };
+  if (p.begrunnelse) body.begrunnelse = p.begrunnelse;
+  if (p.fra) body.fra = p.fra;
+  if (p.til) body.til = p.til;
+  if (p.sluttdato) body.sluttdato = p.sluttdato;
+  if (p.underviserId !== undefined) body.underviser_id = p.underviserId;
+  if (p.avklart !== undefined) body.avklart = p.avklart;
+  const res = await fetch(`${COACHING_BASE}/endre-deltaker`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(body),
+  });
+  const data = await parseJson(res);
+  if (res.status === 200 && data.ok === true) {
+    if (data.til_godkjenning === true) return { kind: 'godkjenning', foresporselId: String(data.foresporsel_id ?? '') };
+    return {
+      kind: 'ok',
+      sluttdato: typeof data.sluttdato === 'string' ? data.sluttdato : undefined,
+      underviser: typeof data.underviser === 'string' ? data.underviser : undefined,
+      skjema: typeof data.skjema === 'string' ? data.skjema : undefined,
+      epost: typeof data.epost === 'string' ? data.epost : undefined,
+    };
+  }
+  if (res.status === 400 && data.krever_avklaring === true) throw new KreverAvklaring(String(data.feil || 'Endringen må avklares med Heine.'));
+  if (res.status === 409) throw new Error('Funksjonen «Endre deltaker» er ikke slått på i CMS-et ennå (HTTP 409).');
+  if (res.status === 404) throw new Error(String(data.feil || 'Påmeldingen finnes ikke eller er ikke din (HTTP 404).'));
+  throw new Error(String(data.feil || `Endringen feilet (HTTP ${res.status}).`));
+}
+
+/** Distinct enrolments for a contact, newest samtale first, taken from the samtale list. */
+export function pameldingerForContact(samtaler: CmsSamtale[], contact: Contact): { pamelding: Pamelding & { id: number }; sisteDato: string }[] {
+  const emails = new Set(contact.emails.map(e => e.value.trim().toLowerCase()).filter(Boolean));
+  const byId = new Map<number, { pamelding: Pamelding & { id: number }; sisteDato: string }>();
+  for (const s of samtaler) {
+    if (!s.pamelding || typeof s.pamelding.id !== 'number') continue;
+    if (!emails.has((s.kontakt_epost || '').trim().toLowerCase())) continue;
+    const prev = byId.get(s.pamelding.id);
+    if (!prev || s.dato > prev.sisteDato) byId.set(s.pamelding.id, { pamelding: s.pamelding as Pamelding & { id: number }, sisteDato: s.dato });
+  }
+  return [...byId.values()].sort((a, b) => b.sisteDato.localeCompare(a.sisteDato));
+}

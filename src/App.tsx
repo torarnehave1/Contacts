@@ -49,6 +49,7 @@ import BuildPill from './components/BuildPill';
 import { buildReport, emptyExtras, extrasSummary, fetchSamtaler, matchSamtaler, sendRapport, validateExtras, type CmsSamtale, type ReportExtras, type ReportPayload } from './lib/coaching';
 import { ReportExtrasFields } from './components/ReportExtrasFields';
 import { PendingReportsModal } from './components/PendingReportsModal';
+import { EndreDeltakerModal } from './components/EndreDeltakerModal';
 import { RegisterUserModal } from './components/RegisterUserModal';
 import { AnalyticsView } from './components/AnalyticsView';
 import { DayView } from './components/DayView';
@@ -301,6 +302,7 @@ function ContactsApp() {
   } | null>(null);
   const [lastReportLog, setLastReportLog] = useState<ContactLog | null>(null);
   const [pendingReports, setPendingReports] = useState<{ emails?: string[] } | null>(null);
+  const [endreDeltakerContact, setEndreDeltakerContact] = useState<Contact | null>(null);
 
   // Interaction log state
   const [logTableId, setLogTableId] = useState<string | null>(null);
@@ -2396,6 +2398,13 @@ function ContactsApp() {
                           >
                             Venter på rapport
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => setEndreDeltakerContact(selectedContact)}
+                            className="w-full sm:w-auto h-12 sm:h-auto mt-2 sm:mt-0 sm:ml-2 px-4 py-2 border border-[#4F46E5] text-[#4338CA] hover:bg-[#EEF2FF] rounded-xl text-sm font-medium transition-colors"
+                          >
+                            Endre deltaker
+                          </button>
                           {lastReportLog?.rapport_sendt_at && (
                             <p className="text-xs text-[#6B7280]">
                               Rapport sist sendt {new Date(lastReportLog.rapport_sendt_at).toLocaleString()}
@@ -3418,6 +3427,10 @@ function ContactsApp() {
           </div>
         )}
       </AnimatePresence>
+
+      {endreDeltakerContact && (
+        <EndreDeltakerModal contact={endreDeltakerContact} onClose={() => setEndreDeltakerContact(null)} />
+      )}
 
       {pendingReports && (
         <PendingReportsModal
