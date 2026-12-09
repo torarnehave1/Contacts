@@ -3,6 +3,22 @@ import { getApiToken } from './auth';
 
 const COACHING_BASE = 'https://api.vegvisr.org/coaching';
 
+export interface Pamelding {
+  id?: number;
+  program: string;
+  underviser?: string;
+  status: string;
+  startdato: string | null;
+  sluttdato: string | null;
+  siste_periode: boolean;
+  pause: { fra: string; til: string | null; begrunnelse: string } | null;
+  videomoduler_aktivert: string | null;
+  gruppesamtaler: { antall: number; siste: string | null };
+  stjerner: number | null;
+  gjetting_stjerner: number | null;
+  forskning: { svar: string | null; for: string; etter: string };
+}
+
 export interface CmsSamtale {
   id: number;
   gcal_event_id: string | null;
@@ -14,13 +30,40 @@ export interface CmsSamtale {
   notater: string | null;
   kontakt_navn: string;
   kontakt_epost: string;
+  pamelding?: Pamelding | null;
 }
+
+export type ResearchChoice = '' | 'onsker_ikke' | 'Sendt' | 'BekreftetAvMentor';
+
+/** What the CMS report form asks besides status/utfall/notater (vegvisr-api.md, 2026-12-09). */
+export interface ReportExtras {
+  avslutning: boolean | null; // null = the "Er dette avslutningssamtalen?" question is not answered
+  gjetting: number | null;
+  forskningFor: ResearchChoice;
+  forskningEtter: ResearchChoice;
+  spurtReferanse: boolean;
+  referanseNotat: string;
+  spurtFormidling: boolean;
+  formidlingNotat: string;
+}
+
+export const emptyExtras = (): ReportExtras => ({
+  avslutning: null,
+  gjetting: null,
+  forskningFor: '',
+  forskningEtter: '',
+  spurtReferanse: false,
+  referanseNotat: '',
+  spurtFormidling: false,
+  formidlingNotat: '',
+});
 
 export interface ReportPayload {
   status: 'Gjennomført' | 'Avlyst' | 'Ikke møtt';
   utfall: string | null;
   notater: string;
   dato: string;
+  extras?: ReportExtras;
 }
 
 // meeting quality -> CMS status/utfall (agreed 2026-06-17, confirmed 2026-10-06)
@@ -52,6 +95,38 @@ export function buildReport(contact: Contact): { report: ReportPayload } | { err
   const notater = (contact.criticalNote || '').trim();
   if (!notater) return { error: 'Critical note er tom — CMS krever notater.' };
   return { report: { status: mapped.status, utfall: mapped.utfall, notater, dato } };
+}
+
+// ── closing conversation / research rules (CMS: "Er dette avslutningssamtalen?") ──
+
+/** The CMS asks the closing-conversation question in the last 14 days before the end date, or when type is avslutning. */
+export const asksClosing = (s: CmsSamtale): boolean => s.type === 'avslutning' || Boolean(s.pamelding?.siste_periode);
+
+/** A closing conversation needs the teacher's star guess unless the enrolment already has one. */
+export const needsGuess = (s: CmsSamtale, x: ReportExtras): boolean => x.avslutning === true && s.pamelding?.gjetting_stjerner == null;
+
+/** Research forms are only offered on Enkel endring enrolments. */
+export const hasResearch = (s: CmsSamtale): boolean => s.pamelding?.program === 'Enkel endring';
+
+/** Why the extras block a send, or null. Mirrors the CMS form. */
+export function validateExtras(s: CmsSamtale, x: ReportExtras): string | null {
+  if (asksClosing(s) && x.avslutning === null) return 'Svar på «Er dette avslutningssamtalen?» (Ja/Nei).';
+  if (needsGuess(s, x) && !(x.gjetting && x.gjetting >= 1 && x.gjetting <= 5)) return 'Velg gjetting på stjerner (1–5) for avslutningssamtalen.';
+  return null;
+}
+
+const RESEARCH_LABEL: Record<string, string> = { onsker_ikke: 'ønsker ikke', Sendt: 'sendt', BekreftetAvMentor: 'bekreftet av mentor' };
+
+/** One-line summary of the extras for previews and the contact log; '' when nothing beyond the basics. */
+export function extrasSummary(s: CmsSamtale, x: ReportExtras): string {
+  const parts: string[] = [];
+  if (x.avslutning === true) parts.push(`avslutningssamtale${needsGuess(s, x) ? ` (gjetting ${x.gjetting}★)` : ''}`);
+  if (x.avslutning === false) parts.push('ikke avslutningssamtale');
+  if (hasResearch(s) && x.forskningFor) parts.push(`FØR-skjema: ${RESEARCH_LABEL[x.forskningFor]}`);
+  if (hasResearch(s) && x.avslutning === true && x.forskningEtter) parts.push(`ETTER-skjema: ${RESEARCH_LABEL[x.forskningEtter]}`);
+  if (x.spurtReferanse) parts.push('spurt om referanse');
+  if (x.spurtFormidling) parts.push('spurt om formidling');
+  return parts.join(', ');
 }
 
 // coaching-report-worker requires the signed-in user's token and checks it against its own
@@ -92,23 +167,53 @@ export function matchSamtaler(samtaler: CmsSamtale[], contact: Contact, dato: st
 
 export interface SendResult {
   coachingId: number;
+  forskning?: { forskning_ja?: string; forskning_for?: string; forskning_etter?: string };
+  info?: string;
 }
 
-/** LIVE WRITE: persists the report in the CMS and the customer's kontaktlogg. */
-export async function sendRapport(coachingId: number, report: ReportPayload): Promise<SendResult> {
+/** The form body the CMS expects for vegvisr_send_rapport. */
+export function buildRapportBody(coachingId: number, report: ReportPayload, samtale?: CmsSamtale): Record<string, string | number> {
   const body: Record<string, string | number> = {
     coaching_id: coachingId,
     status: report.status,
     notater: report.notater,
   };
   if (report.utfall) body.utfall = report.utfall;
+  const x = report.extras;
+  if (x) {
+    if (x.avslutning !== null) {
+      body.er_avslutning = x.avslutning ? 1 : 0;
+      if (x.avslutning && samtale && needsGuess(samtale, x) && x.gjetting) body.gjetting_stjerner = x.gjetting;
+    }
+    if (x.forskningFor) body.forskning_for = x.forskningFor;
+    if (x.avslutning === true && x.forskningEtter) body.forskning_etter = x.forskningEtter;
+    if (x.spurtReferanse) {
+      body.spurt_om_referanse = 1;
+      if (x.referanseNotat.trim()) body.referanse_notat = x.referanseNotat.trim();
+    }
+    if (x.spurtFormidling) {
+      body.spurt_om_formidling = 1;
+      if (x.formidlingNotat.trim()) body.formidling_notat = x.formidlingNotat.trim();
+    }
+  }
+  return body;
+}
+
+/** LIVE WRITE: persists the report in the CMS and the customer's kontaktlogg. */
+export async function sendRapport(coachingId: number, report: ReportPayload, samtale?: CmsSamtale): Promise<SendResult> {
   const res = await fetch(`${COACHING_BASE}/rapport`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(body),
+    body: JSON.stringify(buildRapportBody(coachingId, report, samtale)),
   });
   const data = await parseJson(res);
-  if (res.status === 200 && data.ok === true) return { coachingId: Number(data.coaching_id) };
+  if (res.status === 200 && data.ok === true) {
+    return {
+      coachingId: Number(data.coaching_id),
+      forskning: (data.forskning as SendResult['forskning']) ?? undefined,
+      info: typeof data.info === 'string' ? data.info : undefined,
+    };
+  }
   if (res.status === 202) {
     throw new Error('Samtalen ble ikke funnet i CMS (HTTP 202) — ingenting er lagret som rapport.');
   }

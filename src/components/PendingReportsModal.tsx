@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import type { Contact } from '../types';
-import { fetchSamtaler, mapQuality, sendRapport, type CmsSamtale } from '../lib/coaching';
+import { emptyExtras, extrasSummary, fetchSamtaler, mapQuality, sendRapport, validateExtras, type CmsSamtale, type ReportExtras } from '../lib/coaching';
+import { ReportExtrasFields } from './ReportExtrasFields';
 import { addContactLog } from '../lib/drizzle';
 
 const STATUSES = ['Gjennomført', 'Avlyst', 'Ikke møtt'] as const;
 const UTFALL = ['Feiring/Gjennombrudd', 'OK', 'Håndterbart', 'Rådføring', 'Krise'];
 
 type Edit = { status: string; utfall: string; notater: string };
-type Done = { loggedInContacts: boolean };
+type Done = { loggedInContacts: boolean; extra: string };
 type BulkState = { running: boolean; total: number; index: number; ok: number; failed: number; stopped: string | null };
 
 const pad = (n: number) => String(n).padStart(2, '0');
@@ -32,6 +33,7 @@ export function PendingReportsModal({ contacts, logTableId, initialEmails, onSen
   const [to, setTo] = useState('');
   const [onlyEmails, setOnlyEmails] = useState<string[] | null>(initialEmails && initialEmails.length ? initialEmails.map(e => e.toLowerCase()) : null);
   const [edits, setEdits] = useState<Record<number, Edit>>({});
+  const [extras, setExtras] = useState<Record<number, ReportExtras>>({});
   const [confirmId, setConfirmId] = useState<number | null>(null);
   const [sendingId, setSendingId] = useState<number | null>(null);
   const [rowErrors, setRowErrors] = useState<Record<number, string>>({});
@@ -83,6 +85,16 @@ export function PendingReportsModal({ contacts, logTableId, initialEmails, onSen
     setRowErrors(prev => { const n = { ...prev }; delete n[id]; return n; });
   };
 
+  const extrasOf = (id: number): ReportExtras => extras[id] ?? emptyExtras();
+  const setExtra = (id: number, patch: Partial<ReportExtras>) => {
+    setExtras(prev => ({ ...prev, [id]: { ...extrasOf(id), ...patch } }));
+    setConfirmId(null);
+    setBulkConfirm(false);
+    setBulkAck(false);
+    setPastWarn(null);
+    setRowErrors(prev => { const n = { ...prev }; delete n[id]; return n; });
+  };
+
   const fillFromContact = (s: CmsSamtale) => {
     const c = contactByEmail.get((s.kontakt_epost || '').trim().toLowerCase());
     if (!c) { setRowErrors(prev => ({ ...prev, [s.id]: 'Fant ikke kontakten i Contacts på e-post.' })); return; }
@@ -98,7 +110,8 @@ export function PendingReportsModal({ contacts, logTableId, initialEmails, onSen
     if (!e.status) return 'Velg status.';
     if (e.status === 'Gjennomført' && !e.utfall) return 'Velg utfall (påkrevd ved Gjennomført).';
     if (!e.notater.trim()) return 'Notater er påkrevd av CMS.';
-    return null;
+    const s = samtaler.find(x => x.id === id);
+    return s ? validateExtras(s, extrasOf(id)) : null;
   };
 
   const requestSend = (s: CmsSamtale) => {
@@ -112,20 +125,22 @@ export function PendingReportsModal({ contacts, logTableId, initialEmails, onSen
     const e = editOf(s.id);
     try {
       const utfall = e.status === 'Gjennomført' ? e.utfall : null;
-      const result = await sendRapport(s.id, { status: e.status as 'Gjennomført' | 'Avlyst' | 'Ikke møtt', utfall, notater: e.notater.trim(), dato: s.dato });
+      const x = extrasOf(s.id);
+      const result = await sendRapport(s.id, { status: e.status as 'Gjennomført' | 'Avlyst' | 'Ikke møtt', utfall, notater: e.notater.trim(), dato: s.dato, extras: x }, s);
+      const extra = extrasSummary(s, x);
       const c = contactByEmail.get((s.kontakt_epost || '').trim().toLowerCase());
       let logged = false;
       if (c && logTableId) {
         try {
           const sentAt = new Date();
-          const summary = `Rapport sendt til Enkel endring CMS\nSamtale #${result.coachingId} · ${s.dato}${s.tidspunkt ? ' ' + s.tidspunkt : ''}\nStatus: ${e.status}${utfall ? ' · ' + utfall : ''}\n\n${e.notater.trim()}`;
+          const summary = `Rapport sendt til Enkel endring CMS\nSamtale #${result.coachingId} · ${s.dato}${s.tidspunkt ? ' ' + s.tidspunkt : ''}\nStatus: ${e.status}${utfall ? ' · ' + utfall : ''}${extra ? `\n${extra[0].toUpperCase()}${extra.slice(1)}` : ''}\n\n${e.notater.trim()}`;
           await addContactLog(logTableId, c.id, c.fullName, 'Report', summary, undefined, sentAt, undefined, {
             coaching_id: String(result.coachingId), status: e.status, utfall: utfall ?? '', rapport_sendt_at: sentAt.toISOString(),
           });
           logged = true;
         } catch { /* reported in the row below */ }
       }
-      setDone(prev => ({ ...prev, [s.id]: { loggedInContacts: logged } }));
+      setDone(prev => ({ ...prev, [s.id]: { loggedInContacts: logged, extra } }));
       onSent(c?.id ?? null);
       return null;
     } catch (err) {
@@ -184,6 +199,7 @@ export function PendingReportsModal({ contacts, logTableId, initialEmails, onSen
   // with its prefilled (or edited) values. No preview step — the user chose one click.
   const today = localIso(new Date());
   const pastQueue = visible.filter(s => s.dato < today && !done[s.id] && !validate(s.id));
+  const pastBlocked = visible.filter(s => s.dato < today && !done[s.id] && validate(s.id)).length;
   const [pastWarn, setPastWarn] = useState<{ name: string; n: number }[] | null>(null);
   const sendAllPast = () => {
     setBulk(null);
@@ -266,6 +282,9 @@ export function PendingReportsModal({ contacts, logTableId, initialEmails, onSen
             >
               Send alle passerte ({pastQueue.length})
             </button>
+            {pastBlocked > 0 && (
+              <span className="text-xs text-amber-700" title="Mangler utfall, notat, svar på avslutningssamtale eller gjetting.">{pastBlocked} passerte sendes ikke — mangler svar</span>
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="font-semibold text-[#6B7280]">Møtedato:</span>
@@ -304,7 +323,7 @@ export function PendingReportsModal({ contacts, logTableId, initialEmails, onSen
                 </div>
                 {isDone ? (
                   <p className="text-sm text-emerald-700">
-                    Sendt: {e.status}{e.status === 'Gjennomført' && e.utfall ? ` / ${e.utfall}` : ''}.
+                    Sendt: {e.status}{e.status === 'Gjennomført' && e.utfall ? ` / ${e.utfall}` : ''}{done[s.id].extra ? ` (${done[s.id].extra})` : ''}.
                     {done[s.id].loggedInContacts ? ' Loggført i Contacts.' : contact ? ' Rapporten er sendt, men loggføring i Contacts feilet.' : ' Kontakten finnes ikke i Contacts på e-post, så ingen logg ble skrevet.'}
                   </p>
                 ) : (
@@ -328,13 +347,14 @@ export function PendingReportsModal({ contacts, logTableId, initialEmails, onSen
                       placeholder="Notater fra samtalen (synlig for alle CMS-brukere)"
                       className="w-full px-3 py-2 rounded-xl border border-[#E5E7EB] bg-white text-sm min-h-[70px]"
                     />
+                    <ReportExtrasFields samtale={s} value={extrasOf(s.id)} onChange={patch => setExtra(s.id, patch)} disabled={busy} />
                     <div className="flex flex-wrap items-center justify-between gap-2 mt-3">
                       <button type="button" onClick={() => fillFromContact(s)} className="text-xs text-[#4F46E5] hover:underline">
                         Fyll fra kontaktens kvalitet og Critical note
                       </button>
                       {confirmId === s.id ? (
                         <div className="flex items-center gap-2">
-                          <span className="text-xs text-[#374151]">Sender til live CMS: #{s.id} · {s.dato} · {e.status}{e.status === 'Gjennomført' ? ` / ${e.utfall}` : ''}</span>
+                          <span className="text-xs text-[#374151]">Sender til live CMS: #{s.id} · {s.dato} · {e.status}{e.status === 'Gjennomført' ? ` / ${e.utfall}` : ''}{extrasSummary(s, extrasOf(s.id)) ? ` · ${extrasSummary(s, extrasOf(s.id))}` : ''}</span>
                           <button type="button" onClick={() => setConfirmId(null)} disabled={busy} className="px-3 py-1.5 rounded-lg border border-[#E5E7EB] text-xs">Avbryt</button>
                           <button type="button" onClick={() => send(s)} disabled={busy} className="px-3 py-1.5 rounded-lg bg-[#059669] hover:bg-[#047857] text-white text-xs font-medium disabled:opacity-50">
                             {sendingId === s.id ? 'Sender…' : 'Bekreft og send'}
@@ -409,7 +429,7 @@ export function PendingReportsModal({ contacts, logTableId, initialEmails, onSen
                     const e = editOf(s.id);
                     return (
                       <li key={s.id}>
-                        #{s.id} · {s.dato} · {s.kontakt_navn} — {e.status}{e.status === 'Gjennomført' ? ` / ${e.utfall}` : ''} — «{e.notater.trim().slice(0, 70)}{e.notater.trim().length > 70 ? '…' : ''}»
+                        #{s.id} · {s.dato} · {s.kontakt_navn} — {e.status}{e.status === 'Gjennomført' ? ` / ${e.utfall}` : ''}{extrasSummary(s, extrasOf(s.id)) ? ` (${extrasSummary(s, extrasOf(s.id))})` : ''} — «{e.notater.trim().slice(0, 70)}{e.notater.trim().length > 70 ? '…' : ''}»
                       </li>
                     );
                   })}

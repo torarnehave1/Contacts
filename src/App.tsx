@@ -46,7 +46,8 @@ import { drizzleHeaders, importContacts, listContactWorlds, worldTableId, worldO
 import { ensureContactsTable, loadContacts, bulkInsertContacts, deleteContact, deleteAllContacts, updateContact, ensureContactLogTable, addContactLog, getContactLogs, deleteContactLog, checkEventUidExists, getAllContactLogs, ensureSmsTemplatesTable, getSmsTemplates, saveSmsTemplate, deleteSmsTemplate, ensureEmailTemplatesTable, getEmailTemplates } from './lib/drizzle';
 import EmailModal from './components/EmailModal';
 import BuildPill from './components/BuildPill';
-import { buildReport, fetchSamtaler, matchSamtaler, sendRapport, type CmsSamtale, type ReportPayload } from './lib/coaching';
+import { buildReport, emptyExtras, extrasSummary, fetchSamtaler, matchSamtaler, sendRapport, validateExtras, type CmsSamtale, type ReportExtras, type ReportPayload } from './lib/coaching';
+import { ReportExtrasFields } from './components/ReportExtrasFields';
 import { PendingReportsModal } from './components/PendingReportsModal';
 import { RegisterUserModal } from './components/RegisterUserModal';
 import { AnalyticsView } from './components/AnalyticsView';
@@ -296,6 +297,7 @@ function ContactsApp() {
     sending: boolean;
     error: string | null;
     done: { coachingId: number } | null;
+    extras: ReportExtras;
   } | null>(null);
   const [lastReportLog, setLastReportLog] = useState<ContactLog | null>(null);
   const [pendingReports, setPendingReports] = useState<{ emails?: string[] } | null>(null);
@@ -1360,11 +1362,11 @@ function ContactsApp() {
   const openReportSend = async (contact: Contact) => {
     const built = buildReport(contact);
     if ('error' in built) {
-      setReportSend({ contact, report: null, samtaler: [], loading: false, sending: false, error: built.error, done: null });
+      setReportSend({ contact, report: null, samtaler: [], loading: false, sending: false, error: built.error, done: null, extras: emptyExtras() });
       return;
     }
     const { report } = built;
-    setReportSend({ contact, report, samtaler: [], loading: true, sending: false, error: null, done: null });
+    setReportSend({ contact, report, samtaler: [], loading: true, sending: false, error: null, done: null, extras: emptyExtras() });
     try {
       const matches = matchSamtaler(await fetchSamtaler(), contact, report.dato);
       const emails = contact.emails.map(e => e.value).filter(Boolean).join(', ') || 'ingen e-post';
@@ -1381,14 +1383,17 @@ function ContactsApp() {
     if (!reportSend || !reportSend.report || reportSend.samtaler.length !== 1 || reportSend.sending || reportSend.done) return;
     const { contact, report } = reportSend;
     const samtale = reportSend.samtaler[0];
+    const extrasError = validateExtras(samtale, reportSend.extras);
+    if (extrasError) { setReportSend(prev => prev && { ...prev, error: extrasError }); return; }
+    const extra = extrasSummary(samtale, reportSend.extras);
     setReportSend(prev => prev && { ...prev, sending: true, error: null });
     try {
-      const result = await sendRapport(samtale.id, report);
+      const result = await sendRapport(samtale.id, { ...report, extras: reportSend.extras }, samtale);
       let logError: string | null = null;
       if (logTableId) {
         try {
           const sentAt = new Date();
-          const summary = `Rapport sendt til Enkel endring CMS\nSamtale #${result.coachingId} · ${report.dato}${samtale.tidspunkt ? ' ' + samtale.tidspunkt : ''}\nStatus: ${report.status}${report.utfall ? ' · ' + report.utfall : ''}\n\n${report.notater}`;
+          const summary = `Rapport sendt til Enkel endring CMS\nSamtale #${result.coachingId} · ${report.dato}${samtale.tidspunkt ? ' ' + samtale.tidspunkt : ''}\nStatus: ${report.status}${report.utfall ? ' · ' + report.utfall : ''}${extra ? `\n${extra[0].toUpperCase()}${extra.slice(1)}` : ''}\n\n${report.notater}`;
           await addContactLog(logTableId, contact.id, contact.fullName, 'Report', summary, undefined, sentAt, undefined, {
             coaching_id: String(result.coachingId),
             status: report.status,
@@ -3453,6 +3458,16 @@ function ContactsApp() {
                 <div><dt className="text-xs text-[#6B7280]">Notater (ordrett fra Critical note)</dt><dd className="whitespace-pre-wrap rounded-xl bg-[#F9FAFB] border border-[#E5E7EB] p-3">{reportSend.report.notater}</dd></div>
               </dl>
             )}
+            {reportSend.samtaler.length === 1 && !reportSend.done && (
+              <div className="mb-4">
+                <ReportExtrasFields
+                  samtale={reportSend.samtaler[0]}
+                  value={reportSend.extras}
+                  onChange={patch => setReportSend(prev => prev && { ...prev, extras: { ...prev.extras, ...patch }, error: null })}
+                  disabled={reportSend.sending}
+                />
+              </div>
+            )}
             {reportSend.samtaler.length === 1 && ['Gjennomført', 'Avlyst', 'Ikke møtt'].includes(reportSend.samtaler[0].status) && !reportSend.done && (
               <p className="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-xl p-3 mb-4">
                 Denne samtalen er allerede rapportert ({reportSend.samtaler[0].status}). Sending overskriver både samtalen og notatet i kontaktloggen.
@@ -3479,7 +3494,7 @@ function ContactsApp() {
                 <button
                   type="button"
                   onClick={confirmReportSend}
-                  disabled={reportSend.loading || reportSend.sending || !reportSend.report || reportSend.samtaler.length !== 1}
+                  disabled={reportSend.loading || reportSend.sending || !reportSend.report || reportSend.samtaler.length !== 1 || Boolean(validateExtras(reportSend.samtaler[0], reportSend.extras))}
                   className="px-4 py-2 rounded-xl bg-[#059669] hover:bg-[#047857] text-white text-sm font-medium disabled:opacity-50"
                 >
                   {reportSend.sending ? 'Sender…' : 'Bekreft og send'}
