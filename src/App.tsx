@@ -31,6 +31,7 @@ import {
   Users,
   BarChart3,
   ChevronLeft,
+  Pencil,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import CalendarSyncModal from './components/CalendarSyncModal';
@@ -43,7 +44,7 @@ import { parseICalFile, findContactByEmail, extractLabelsFromEventName, getMatch
 import { readStoredUser, getApiToken, type AuthUser } from './lib/auth';
 import { listSlugs, updateSlugAllowedEmails, mergeEmails, type RealtimeSlug } from './lib/realtimeSlugs';
 import { drizzleHeaders, importContacts, listContactWorlds, worldTableId, worldOf, type WorldChoice, type ImportProgress, type ContactsFeature } from './lib/drizzle';
-import { ensureContactsTable, loadContacts, bulkInsertContacts, deleteContact, deleteAllContacts, updateContact, ensureContactLogTable, addContactLog, getContactLogs, deleteContactLog, checkEventUidExists, getAllContactLogs, ensureSmsTemplatesTable, getSmsTemplates, saveSmsTemplate, deleteSmsTemplate, ensureEmailTemplatesTable, getEmailTemplates } from './lib/drizzle';
+import { ensureContactsTable, loadContacts, bulkInsertContacts, deleteContact, deleteAllContacts, updateContact, mutateContactLabels, computeUpdatedLabels, cleanContactLabel, ensureContactLogTable, addContactLog, getContactLogs, deleteContactLog, checkEventUidExists, getAllContactLogs, ensureSmsTemplatesTable, getSmsTemplates, saveSmsTemplate, deleteSmsTemplate, ensureEmailTemplatesTable, getEmailTemplates } from './lib/drizzle';
 import EmailModal from './components/EmailModal';
 import BuildPill from './components/BuildPill';
 import { buildReport, emptyExtras, extrasSummary, fetchSamtaler, matchSamtaler, sendRapport, validateExtras, type CmsSamtale, type ReportExtras, type ReportPayload } from './lib/coaching';
@@ -280,8 +281,14 @@ function ContactsApp() {
   const [error, setError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [labelPickerOpen, setLabelPickerOpen] = useState(false);
+  const [removeLabelPickerOpen, setRemoveLabelPickerOpen] = useState(false);
   const [newLabelInput, setNewLabelInput] = useState('');
   const [labelActionLoading, setLabelActionLoading] = useState(false);
+  const [contactLabelPopoverOpen, setContactLabelPopoverOpen] = useState(false);
+  const [contactLabelInput, setContactLabelInput] = useState('');
+  const [editLabelInput, setEditLabelInput] = useState('');
+  const [labelModal, setLabelModal] = useState<{ mode: 'rename' | 'delete'; label: string } | null>(null);
+  const [renameLabelInput, setRenameLabelInput] = useState('');
 
   // Analytics state
   const [activeView, setActiveView] = useState<'contacts' | 'analytics' | 'calendar' | 'reports'>('contacts');
@@ -576,7 +583,8 @@ function ContactsApp() {
   };
 
   const openEditModal = (contact: Contact) => {
-    setEditingContact({ ...contact });
+    setEditingContact({ ...contact, labels: [...contact.labels] });
+    setEditLabelInput('');
     setIsEditModalOpen(true);
   };
 
@@ -764,6 +772,7 @@ function ContactsApp() {
       return next;
     });
     setLabelPickerOpen(false);
+    setRemoveLabelPickerOpen(false);
   };
 
   const toggleSelectAll = (filtered: Contact[]) => {
@@ -774,27 +783,148 @@ function ContactsApp() {
       setSelectedIds(new Set(filtered.map(c => c.id)));
     }
     setLabelPickerOpen(false);
+    setRemoveLabelPickerOpen(false);
   };
 
   const applyLabel = async (label: string) => {
-    const trimmed = label.trim();
-    if (!trimmed || !tableId || selectedIds.size === 0) return;
+    const cleaned = cleanContactLabel(label);
+    if (!cleaned || !tableId || selectedIds.size === 0) return;
     setLabelActionLoading(true);
     try {
-      await Promise.all([...selectedIds].map(async id => {
-        const contact = contacts.find(c => c.id === id);
-        if (!contact) return;
-        if (contact.labels.includes(trimmed)) return;
-        const newLabels = [...contact.labels, trimmed];
-        await updateContact(tableId, id, { labels: JSON.stringify(newLabels) });
-        setContacts(prev => prev.map(c => c.id === id ? { ...c, labels: newLabels } : c));
-        markRecent(id);
+      const ids = [...selectedIds];
+      const idSet = new Set(ids);
+      const spec = { action: 'add' as const, contactIds: ids, label: cleaned };
+      await mutateContactLabels(tableId, spec, contacts);
+      setContacts(prev => prev.map(c => {
+        if (!idSet.has(c.id)) return c;
+        const next = computeUpdatedLabels(c.labels, spec);
+        return next.changed ? { ...c, labels: next.labels } : c;
       }));
+      ids.forEach(id => markRecent(id));
       setLabelPickerOpen(false);
       setNewLabelInput('');
       setSelectedIds(new Set());
+      setError(null);
     } catch {
       setError('Failed to apply label. Please try again.');
+    } finally {
+      setLabelActionLoading(false);
+    }
+  };
+
+  const removeLabelFromSelected = async (label: string) => {
+    const cleaned = cleanContactLabel(label);
+    if (!cleaned || !tableId || selectedIds.size === 0) return;
+    setLabelActionLoading(true);
+    try {
+      const ids = [...selectedIds];
+      const idSet = new Set(ids);
+      const spec = { action: 'remove' as const, contactIds: ids, label: cleaned };
+      await mutateContactLabels(tableId, spec, contacts);
+      setContacts(prev => prev.map(c => {
+        if (!idSet.has(c.id)) return c;
+        const next = computeUpdatedLabels(c.labels, spec);
+        return next.changed ? { ...c, labels: next.labels } : c;
+      }));
+      setRemoveLabelPickerOpen(false);
+      setSelectedIds(new Set());
+      setError(null);
+    } catch {
+      setError('Failed to remove label from selected contacts. Please try again.');
+    } finally {
+      setLabelActionLoading(false);
+    }
+  };
+
+  const addLabelToContact = async (contact: Contact, rawLabel: string) => {
+    const cleaned = cleanContactLabel(rawLabel);
+    if (!cleaned || !tableId) return;
+    const spec = { action: 'add' as const, contactId: contact.id, label: cleaned };
+    const next = computeUpdatedLabels(contact.labels, spec);
+    if (!next.changed) {
+      setContactLabelInput('');
+      setContactLabelPopoverOpen(false);
+      return;
+    }
+    setLabelActionLoading(true);
+    try {
+      await mutateContactLabels(tableId, spec, contacts);
+      setContacts(prev => prev.map(c => (c.id === contact.id ? { ...c, labels: next.labels } : c)));
+      markRecent(contact.id);
+      setContactLabelInput('');
+      setContactLabelPopoverOpen(false);
+      setError(null);
+    } catch {
+      setError('Failed to add label. Please try again.');
+    } finally {
+      setLabelActionLoading(false);
+    }
+  };
+
+  const removeLabelFromContact = async (contact: Contact, label: string) => {
+    if (!tableId) return;
+    const spec = { action: 'remove' as const, contactId: contact.id, label };
+    const next = computeUpdatedLabels(contact.labels, spec);
+    if (!next.changed) return;
+    setLabelActionLoading(true);
+    try {
+      await mutateContactLabels(tableId, spec, contacts);
+      setContacts(prev => prev.map(c => (c.id === contact.id ? { ...c, labels: next.labels } : c)));
+      setError(null);
+    } catch {
+      setError('Failed to remove label. Please try again.');
+    } finally {
+      setLabelActionLoading(false);
+    }
+  };
+
+  const handleRenameLabel = async () => {
+    if (!tableId || !labelModal || labelModal.mode !== 'rename') return;
+    const fromLabel = labelModal.label;
+    const toLabel = cleanContactLabel(renameLabelInput);
+    if (!toLabel || toLabel === fromLabel) {
+      setLabelModal(null);
+      return;
+    }
+    setLabelActionLoading(true);
+    try {
+      const spec = { action: 'rename' as const, fromLabel, toLabel };
+      await mutateContactLabels(tableId, spec, contacts);
+      setContacts(prev => prev.map(c => {
+        const next = computeUpdatedLabels(c.labels, spec);
+        return next.changed ? { ...c, labels: next.labels } : c;
+      }));
+      if (activeLabel && activeLabel.toLowerCase() === fromLabel.toLowerCase()) {
+        setActiveLabel(toLabel);
+      }
+      setLabelModal(null);
+      setRenameLabelInput('');
+      setError(null);
+    } catch {
+      setError('Failed to rename label. Please try again.');
+    } finally {
+      setLabelActionLoading(false);
+    }
+  };
+
+  const handleDeleteLabel = async () => {
+    if (!tableId || !labelModal || labelModal.mode !== 'delete') return;
+    const target = labelModal.label;
+    setLabelActionLoading(true);
+    try {
+      const spec = { action: 'delete' as const, label: target };
+      await mutateContactLabels(tableId, spec, contacts);
+      setContacts(prev => prev.map(c => {
+        const next = computeUpdatedLabels(c.labels, spec);
+        return next.changed ? { ...c, labels: next.labels } : c;
+      }));
+      if (activeLabel && activeLabel.toLowerCase() === target.toLowerCase()) {
+        setActiveLabel(null);
+      }
+      setLabelModal(null);
+      setError(null);
+    } catch {
+      setError('Failed to delete label. Please try again.');
     } finally {
       setLabelActionLoading(false);
     }
@@ -1254,11 +1384,32 @@ function ContactsApp() {
     return () => document.removeEventListener('paste', onPaste);
   }, [selectedContactId, tableId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const allLabels = useMemo(() => {
-    const labels = new Set<string>();
-    contacts.forEach(c => c.labels.forEach(l => labels.add(l)));
-    return Array.from(labels).sort();
+  const labelCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    contacts.forEach(c => c.labels.forEach(l => counts.set(l, (counts.get(l) || 0) + 1)));
+    return counts;
   }, [contacts]);
+
+  const allLabels = useMemo(() => {
+    return Array.from(labelCounts.keys()).sort((a, b) => a.localeCompare(b));
+  }, [labelCounts]);
+
+  const selectedLabelsWithCounts = useMemo(() => {
+    if (selectedIds.size === 0) return [] as Array<{ label: string; count: number }>;
+    const counts = new Map<string, number>();
+    contacts.forEach(c => {
+      if (!selectedIds.has(c.id)) return;
+      c.labels.forEach(l => counts.set(l, (counts.get(l) || 0) + 1));
+    });
+    return Array.from(counts.entries())
+      .map(([label, count]) => ({ label, count }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [contacts, selectedIds]);
+
+  useEffect(() => {
+    setContactLabelPopoverOpen(false);
+    setContactLabelInput('');
+  }, [selectedContactId]);
 
   const filteredContacts = useMemo(() => {
     return contacts
@@ -1538,21 +1689,52 @@ function ContactsApp() {
             <div className="pt-4 pb-2 px-4 text-[11px] font-bold text-[#9CA3AF] uppercase tracking-wider">Labels</div>
 
             {allLabels.map(label => (
-              <button
-                type="button"
+              <div
                 key={label}
-                onClick={() => setActiveLabel(label)}
                 className={cn(
-                  "w-full flex items-center gap-3 px-4 py-2.5 rounded-lg text-sm font-medium transition-colors",
+                  "group flex items-center gap-1 rounded-lg transition-colors pr-1.5",
                   activeLabel === label ? "bg-[#F3F4F6] text-[var(--brand-accent,#4F46E5)]" : "text-[#6B7280] hover:bg-[#F9FAFB]"
                 )}
               >
-                <Filter size={18} />
-                {label}
-                <span className="ml-auto text-xs opacity-60">
-                  {contacts.filter(c => c.labels.includes(label)).length}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveLabel(label)}
+                  className="flex-1 min-w-0 flex items-center gap-3 pl-4 pr-1 py-2.5 text-sm font-medium text-left"
+                >
+                  <Filter size={16} className="flex-shrink-0" />
+                  <span className="truncate">{label}</span>
+                  <span className="ml-auto text-xs opacity-60 flex-shrink-0">
+                    {labelCounts.get(label) || 0}
+                  </span>
+                </button>
+                <div className="flex items-center gap-0.5 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity flex-shrink-0">
+                  <button
+                    type="button"
+                    aria-label={`Rename label ${label}`}
+                    title={`Rename "${label}"`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setRenameLabelInput(label);
+                      setLabelModal({ mode: 'rename', label });
+                    }}
+                    className="p-1.5 rounded-md text-[#6B7280] hover:text-[var(--brand-accent,#4F46E5)] hover:bg-white transition-colors"
+                  >
+                    <Pencil size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete label ${label}`}
+                    title={`Delete "${label}" from all contacts`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setLabelModal({ mode: 'delete', label });
+                    }}
+                    className="p-1.5 rounded-md text-[#6B7280] hover:text-red-600 hover:bg-red-50 transition-colors"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              </div>
             ))}
 
             {contacts.length > 0 && can('clear_all') && (
@@ -1836,18 +2018,26 @@ function ContactsApp() {
                 )}
                 <button
                   type="button"
-                  onClick={() => setLabelPickerOpen(p => !p)}
+                  onClick={() => { setLabelPickerOpen(p => !p); setRemoveLabelPickerOpen(false); }}
                   className="flex items-center gap-1.5 px-3 py-1.5 bg-[var(--brand-accent,#4F46E5)] hover:bg-[var(--brand-accent-dark,#4338CA)] text-white text-xs font-semibold rounded-lg transition-colors"
                 >
                   <Tag size={13} />
                   Add Label
                 </button>
+                <button
+                  type="button"
+                  onClick={() => { setRemoveLabelPickerOpen(p => !p); setLabelPickerOpen(false); }}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-[#D1D5DB] hover:bg-red-50 hover:text-red-600 hover:border-red-200 text-[#374151] text-xs font-semibold rounded-lg transition-colors"
+                >
+                  <X size={13} />
+                  Remove Label
+                </button>
 
-                {/* Label picker dropdown */}
+                {/* Label picker dropdown (Add) */}
                 {labelPickerOpen && (
                   <div className="absolute top-full left-0 right-0 z-30 bg-white border border-[#E5E7EB] shadow-xl rounded-b-2xl p-4">
                     <p className="text-[11px] font-bold text-[#9CA3AF] uppercase tracking-wider mb-3">Existing labels</p>
-                    <div className="flex flex-wrap gap-2 mb-4">
+                    <div className="flex flex-wrap gap-2 mb-4 max-h-40 overflow-y-auto">
                       {allLabels.length === 0 && (
                         <span className="text-xs text-[#9CA3AF]">No labels yet</span>
                       )}
@@ -1883,6 +2073,34 @@ function ContactsApp() {
                         {labelActionLoading ? '...' : 'Apply'}
                       </button>
                     </div>
+                  </div>
+                )}
+
+                {/* Label picker dropdown (Remove from selected) */}
+                {removeLabelPickerOpen && (
+                  <div className="absolute top-full left-0 right-0 z-30 bg-white border border-[#E5E7EB] shadow-xl rounded-b-2xl p-4">
+                    <p className="text-[11px] font-bold text-[#9CA3AF] uppercase tracking-wider mb-3">
+                      Remove label from {selectedIds.size} selected contact{selectedIds.size === 1 ? '' : 's'}
+                    </p>
+                    {selectedLabelsWithCounts.length === 0 ? (
+                      <span className="text-xs text-[#9CA3AF]">Selected contacts have no labels.</span>
+                    ) : (
+                      <div className="flex flex-wrap gap-2 max-h-48 overflow-y-auto">
+                        {selectedLabelsWithCounts.map(({ label, count }) => (
+                          <button
+                            key={label}
+                            type="button"
+                            onClick={() => removeLabelFromSelected(label)}
+                            disabled={labelActionLoading}
+                            className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#F3F4F6] hover:bg-red-50 hover:text-red-600 text-[#4B5563] text-xs font-semibold rounded-full transition-colors disabled:opacity-50"
+                          >
+                            <span>{label}</span>
+                            <span className="text-[10px] opacity-70">({count})</span>
+                            <X size={12} />
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -2066,12 +2284,97 @@ function ContactsApp() {
                         {selectedContact.nickname && (
                           <p className="text-lg text-[#6B7280] mb-4">"{selectedContact.nickname}"</p>
                         )}
-                        <div className="flex flex-wrap gap-2">
+                        <div className="relative flex flex-wrap items-center gap-2">
                           {selectedContact.labels.map(label => (
-                            <span key={label} className="px-3 py-1 bg-[#F3F4F6] text-[#4B5563] text-xs font-semibold rounded-full uppercase tracking-wider">
-                              {label}
+                            <span
+                              key={label}
+                              className="inline-flex items-center gap-1.5 pl-3 pr-1.5 py-1 bg-[#F3F4F6] text-[#4B5563] text-xs font-semibold rounded-full uppercase tracking-wider"
+                            >
+                              <span>{label}</span>
+                              <button
+                                type="button"
+                                aria-label={`Remove label ${label}`}
+                                title={`Remove "${label}"`}
+                                disabled={labelActionLoading}
+                                onClick={() => removeLabelFromContact(selectedContact, label)}
+                                className="p-0.5 rounded-full text-[#6B7280] hover:bg-red-100 hover:text-red-600 transition-colors disabled:opacity-50"
+                              >
+                                <X size={12} />
+                              </button>
                             </span>
                           ))}
+                          <button
+                            type="button"
+                            onClick={() => setContactLabelPopoverOpen(p => !p)}
+                            disabled={labelActionLoading}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 border border-dashed border-[#D1D5DB] hover:border-[var(--brand-accent,#4F46E5)] hover:text-[var(--brand-accent,#4F46E5)] text-[#6B7280] text-xs font-semibold rounded-full transition-colors disabled:opacity-50"
+                          >
+                            <Plus size={12} />
+                            <span>Label</span>
+                          </button>
+
+                          {contactLabelPopoverOpen && (
+                            <div className="absolute left-0 top-full mt-2 z-30 w-72 max-w-[calc(100vw-2rem)] bg-white border border-[#E5E7EB] shadow-xl rounded-xl p-3">
+                              <div className="flex items-center justify-between mb-2">
+                                <span className="text-[11px] font-bold text-[#9CA3AF] uppercase tracking-wider">Add label</span>
+                                <button
+                                  type="button"
+                                  aria-label="Close label picker"
+                                  onClick={() => setContactLabelPopoverOpen(false)}
+                                  className="p-0.5 text-[#9CA3AF] hover:text-[#4B5563] rounded"
+                                >
+                                  <X size={14} />
+                                </button>
+                              </div>
+                              <div className="flex gap-1.5 mb-2.5">
+                                <input
+                                  type="text"
+                                  value={contactLabelInput}
+                                  onChange={e => setContactLabelInput(e.target.value)}
+                                  onKeyDown={e => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      addLabelToContact(selectedContact, contactLabelInput);
+                                    }
+                                  }}
+                                  placeholder="Type or pick a label..."
+                                  className="flex-1 min-w-0 px-2.5 py-1.5 bg-[#F9FAFB] border border-[#E5E7EB] rounded-lg text-xs focus:ring-2 focus:ring-[var(--brand-accent,#4F46E5)] outline-none"
+                                  autoFocus
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => addLabelToContact(selectedContact, contactLabelInput)}
+                                  disabled={!cleanContactLabel(contactLabelInput) || labelActionLoading}
+                                  className="px-3 py-1.5 bg-[var(--brand-accent,#4F46E5)] hover:bg-[var(--brand-accent-dark,#4338CA)] text-white text-xs font-semibold rounded-lg disabled:opacity-50 transition-colors"
+                                >
+                                  Add
+                                </button>
+                              </div>
+                              {(() => {
+                                const existingLow = new Set(selectedContact.labels.map(l => l.toLowerCase()));
+                                const filter = contactLabelInput.trim().toLowerCase();
+                                const suggestions = allLabels.filter(
+                                  l => !existingLow.has(l.toLowerCase()) && (!filter || l.toLowerCase().includes(filter)),
+                                );
+                                if (suggestions.length === 0) return null;
+                                return (
+                                  <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto pt-1 border-t border-[#F3F4F6]">
+                                    {suggestions.map(label => (
+                                      <button
+                                        key={label}
+                                        type="button"
+                                        disabled={labelActionLoading}
+                                        onClick={() => addLabelToContact(selectedContact, label)}
+                                        className="px-2.5 py-1 bg-[#F3F4F6] hover:bg-[#EEF2FF] hover:text-[var(--brand-accent,#4F46E5)] text-[#4B5563] text-xs font-medium rounded-full transition-colors"
+                                      >
+                                        + {label}
+                                      </button>
+                                    ))}
+                                  </div>
+                                );
+                              })()}
+                            </div>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -3392,6 +3695,97 @@ function ContactsApp() {
                   />
                 </div>
 
+                {/* Labels */}
+                <div>
+                  <label htmlFor="edit-label-input" className="block text-sm font-semibold text-[#1F2937] mb-2">Labels</label>
+                  <div className="flex flex-wrap gap-2 mb-3">
+                    {editingContact.labels.length === 0 ? (
+                      <span className="text-xs text-[#9CA3AF]">No labels on this contact</span>
+                    ) : (
+                      editingContact.labels.map(label => (
+                        <span
+                          key={label}
+                          className="inline-flex items-center gap-1.5 pl-3 pr-1.5 py-1 bg-[#F3F4F6] text-[#4B5563] text-xs font-semibold rounded-full"
+                        >
+                          <span>{label}</span>
+                          <button
+                            type="button"
+                            aria-label={`Remove label ${label}`}
+                            onClick={() => setEditingContact({
+                              ...editingContact,
+                              labels: editingContact.labels.filter(l => l !== label),
+                            })}
+                            className="p-0.5 rounded-full text-[#6B7280] hover:bg-red-100 hover:text-red-600 transition-colors"
+                          >
+                            <X size={12} />
+                          </button>
+                        </span>
+                      ))
+                    )}
+                  </div>
+                  <div className="flex gap-2 mb-2">
+                    <input
+                      id="edit-label-input"
+                      type="text"
+                      value={editLabelInput}
+                      onChange={e => setEditLabelInput(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const cleaned = cleanContactLabel(editLabelInput);
+                          if (!cleaned) return;
+                          if (!editingContact.labels.some(l => l.toLowerCase() === cleaned.toLowerCase())) {
+                            setEditingContact({ ...editingContact, labels: [...editingContact.labels, cleaned] });
+                          }
+                          setEditLabelInput('');
+                        }
+                      }}
+                      placeholder="Add label..."
+                      className="flex-1 px-4 py-2 border border-[#D1D5DB] rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[var(--brand-accent,#4F46E5)]"
+                    />
+                    <button
+                      type="button"
+                      disabled={!cleanContactLabel(editLabelInput)}
+                      onClick={() => {
+                        const cleaned = cleanContactLabel(editLabelInput);
+                        if (!cleaned) return;
+                        if (!editingContact.labels.some(l => l.toLowerCase() === cleaned.toLowerCase())) {
+                          setEditingContact({ ...editingContact, labels: [...editingContact.labels, cleaned] });
+                        }
+                        setEditLabelInput('');
+                      }}
+                      className="px-4 py-2 bg-[#F3F4F6] hover:bg-[#EEF2FF] hover:text-[var(--brand-accent,#4F46E5)] text-[#374151] text-sm font-semibold rounded-lg disabled:opacity-50 transition-colors"
+                    >
+                      Add
+                    </button>
+                  </div>
+                  {(() => {
+                    const existingLow = new Set(editingContact.labels.map(l => l.toLowerCase()));
+                    const filter = editLabelInput.trim().toLowerCase();
+                    const available = allLabels.filter(
+                      l => !existingLow.has(l.toLowerCase()) && (!filter || l.toLowerCase().includes(filter)),
+                    );
+                    if (available.length === 0) return null;
+                    return (
+                      <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pt-1">
+                        {available.map(label => (
+                          <button
+                            key={label}
+                            type="button"
+                            onClick={() => {
+                              setEditingContact({ ...editingContact, labels: [...editingContact.labels, label] });
+                              setEditLabelInput('');
+                            }}
+                            className="px-2.5 py-1 bg-[#F9FAFB] border border-[#E5E7EB] hover:border-[var(--brand-accent,#4F46E5)] hover:text-[var(--brand-accent,#4F46E5)] text-[#4B5563] text-xs font-medium rounded-full transition-colors"
+                          >
+                            + {label}
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
+                </div>
+
                 {/* Notes */}
                 <div>
                   <label htmlFor="edit-notes" className="block text-sm font-semibold text-[#1F2937] mb-2">Notes</label>
@@ -3866,6 +4260,134 @@ function ContactsApp() {
                   </button>
                 </div>
               </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Rename / Delete Label Modal */}
+      <AnimatePresence>
+        {labelModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => !labelActionLoading && setLabelModal(null)}
+              className="fixed inset-0 bg-black/50 backdrop-blur-sm"
+            />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 10 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 10 }}
+              className="relative bg-white w-full max-w-md rounded-2xl shadow-2xl border border-[#E5E7EB] p-6"
+            >
+              {(() => {
+                const count = labelCounts.get(labelModal.label) || 0;
+                if (labelModal.mode === 'rename') {
+                  const cleanedTarget = cleanContactLabel(renameLabelInput);
+                  const mergeTarget = cleanedTarget && cleanedTarget.toLowerCase() !== labelModal.label.toLowerCase()
+                    ? allLabels.find(l => l.toLowerCase() === cleanedTarget.toLowerCase())
+                    : null;
+                  return (
+                    <>
+                      <div className="flex items-center justify-between mb-4">
+                        <h3 className="text-lg font-bold text-[#1F2937]">Rename Label</h3>
+                        <button
+                          type="button"
+                          disabled={labelActionLoading}
+                          onClick={() => setLabelModal(null)}
+                          className="p-1.5 hover:bg-[#F3F4F6] rounded-lg text-[#6B7280]"
+                        >
+                          <X size={20} />
+                        </button>
+                      </div>
+                      <p className="text-sm text-[#4B5563] mb-4">
+                        Rename <span className="font-semibold text-[#111827]">"{labelModal.label}"</span> across{' '}
+                        <span className="font-semibold">{count}</span> contact{count === 1 ? '' : 's'}.
+                      </p>
+                      <input
+                        type="text"
+                        value={renameLabelInput}
+                        onChange={e => setRenameLabelInput(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' && !labelActionLoading && cleanedTarget) {
+                            e.preventDefault();
+                            handleRenameLabel();
+                          }
+                        }}
+                        placeholder="New label name..."
+                        className="w-full px-4 py-2.5 border border-[#D1D5DB] rounded-xl text-sm focus:ring-2 focus:ring-[var(--brand-accent,#4F46E5)] outline-none mb-3"
+                        autoFocus
+                      />
+                      {mergeTarget && (
+                        <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800">
+                          Label <span className="font-semibold">"{mergeTarget}"</span> already exists. Renaming will merge both labels without duplicates.
+                        </div>
+                      )}
+                      <div className="flex justify-end gap-3 mt-4">
+                        <button
+                          type="button"
+                          disabled={labelActionLoading}
+                          onClick={() => setLabelModal(null)}
+                          className="px-4 py-2 border border-[#D1D5DB] rounded-lg text-sm font-medium text-[#4B5563] hover:bg-[#F3F4F6] disabled:opacity-50"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={labelActionLoading || !cleanedTarget || cleanedTarget === labelModal.label}
+                          onClick={handleRenameLabel}
+                          className="px-4 py-2 bg-[var(--brand-accent,#4F46E5)] hover:bg-[var(--brand-accent-dark,#4338CA)] text-white rounded-lg text-sm font-medium disabled:opacity-50"
+                        >
+                          {labelActionLoading ? 'Saving...' : mergeTarget ? 'Merge Labels' : 'Rename'}
+                        </button>
+                      </div>
+                    </>
+                  );
+                }
+
+                return (
+                  <>
+                    <div className="flex items-center justify-between mb-4">
+                      <h3 className="text-lg font-bold text-[#1F2937]">Delete Label</h3>
+                      <button
+                        type="button"
+                        disabled={labelActionLoading}
+                        onClick={() => setLabelModal(null)}
+                        className="p-1.5 hover:bg-[#F3F4F6] rounded-lg text-[#6B7280]"
+                      >
+                        <X size={20} />
+                      </button>
+                    </div>
+                    <p className="text-sm text-[#4B5563] mb-2">
+                      Remove label <span className="font-semibold text-[#111827]">"{labelModal.label}"</span> from{' '}
+                      <span className="font-semibold">{count}</span> contact{count === 1 ? '' : 's'}?
+                    </p>
+                    <p className="text-xs text-[#6B7280] mb-5">
+                      No contacts will be deleted — only the label will be removed.
+                    </p>
+                    <div className="flex justify-end gap-3">
+                      <button
+                        type="button"
+                        disabled={labelActionLoading}
+                        onClick={() => setLabelModal(null)}
+                        className="px-4 py-2 border border-[#D1D5DB] rounded-lg text-sm font-medium text-[#4B5563] hover:bg-[#F3F4F6] disabled:opacity-50"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={labelActionLoading}
+                        onClick={handleDeleteLabel}
+                        className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg text-sm font-medium disabled:opacity-50"
+                      >
+                        {labelActionLoading ? 'Removing...' : 'Delete Label'}
+                      </button>
+                    </div>
+                  </>
+                );
+              })()}
             </motion.div>
           </div>
         )}

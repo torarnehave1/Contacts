@@ -277,6 +277,140 @@ export async function updateContact(tableId: string, id: string, record: Record<
   }
 }
 
+export type LabelMutationAction = 'add' | 'remove' | 'set' | 'rename' | 'delete';
+
+export type LabelMutationRequest = {
+  action: LabelMutationAction;
+  contactId?: string;
+  contactIds?: string[];
+  label?: string;
+  labels?: string[];
+  fromLabel?: string;
+  toLabel?: string;
+};
+
+export type LabelMutationResult = {
+  matched: number;
+  updated: number;
+};
+
+export function cleanContactLabel(value: string): string {
+  return value.trim().replace(/^#+/, '').trim();
+}
+
+export function computeUpdatedLabels(
+  current: string[],
+  spec: LabelMutationRequest,
+): { labels: string[]; changed: boolean } {
+  const base = current.map(s => s.trim()).filter(Boolean);
+  let next = base;
+  if (spec.action === 'add') {
+    const incoming = [
+      ...(spec.labels || []),
+      ...(spec.label ? [spec.label] : []),
+    ].map(cleanContactLabel).filter(Boolean);
+    const seen = new Set(base.map(l => l.toLowerCase()));
+    next = [...base];
+    for (const l of incoming) {
+      const low = l.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      next.push(l);
+    }
+  } else if (spec.action === 'remove') {
+    const drop = new Set(
+      [...(spec.labels || []), ...(spec.label ? [spec.label] : [])]
+        .map(cleanContactLabel)
+        .filter(Boolean)
+        .map(l => l.toLowerCase()),
+    );
+    next = base.filter(l => !drop.has(l.toLowerCase()));
+  } else if (spec.action === 'set') {
+    const seen = new Set<string>();
+    next = [];
+    for (const raw of spec.labels || []) {
+      const cleaned = cleanContactLabel(raw);
+      if (!cleaned) continue;
+      const low = cleaned.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      next.push(cleaned);
+    }
+  } else if (spec.action === 'rename') {
+    const from = cleanContactLabel(spec.fromLabel || spec.label || '');
+    const to = cleanContactLabel(spec.toLabel || '');
+    const fromLow = from.toLowerCase();
+    const toLow = to.toLowerCase();
+    if (from && to && base.some(l => l.toLowerCase() === fromLow)) {
+      const seen = new Set<string>();
+      next = [];
+      for (const l of base) {
+        const low = l.toLowerCase();
+        const mapped = low === fromLow || low === toLow ? to : l;
+        const key = mapped.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        next.push(mapped);
+      }
+    }
+  } else if (spec.action === 'delete') {
+    const targetLow = cleanContactLabel(spec.label || spec.fromLabel || '').toLowerCase();
+    if (targetLow) next = base.filter(l => l.toLowerCase() !== targetLow);
+  }
+  const changed = next.length !== base.length || next.some((l, i) => l !== base[i]);
+  return { labels: next, changed };
+}
+
+/**
+ * Add, remove, set, rename, or globally delete labels on contacts.
+ * For a World table, calls the batched server endpoint POST /world-contacts/labels.
+ * For a personal Drizzle table, updates changed contacts in bounded parallel batches.
+ */
+export async function mutateContactLabels(
+  tableId: string,
+  payload: LabelMutationRequest,
+  currentContacts: Contact[],
+): Promise<LabelMutationResult> {
+  const world = worldOf(tableId);
+  if (world) {
+    const res = await worldFetch<{ matched?: number; updated?: number }>('/labels', {
+      method: 'POST',
+      body: JSON.stringify({ world, ...payload }),
+    });
+    return { matched: Number(res.matched || 0), updated: Number(res.updated || 0) };
+  }
+
+  let targets: Contact[] = [];
+  if (payload.action === 'add' || payload.action === 'remove' || payload.action === 'set') {
+    const idSet = new Set([
+      ...(payload.contactId ? [payload.contactId] : []),
+      ...(payload.contactIds || []),
+    ]);
+    targets = currentContacts.filter(c => idSet.has(c.id));
+  } else {
+    const targetLow = cleanContactLabel(
+      payload.action === 'rename' ? (payload.fromLabel || payload.label || '') : (payload.label || payload.fromLabel || ''),
+    ).toLowerCase();
+    targets = currentContacts.filter(c => c.labels.some(l => l.toLowerCase() === targetLow));
+  }
+
+  const updates: { id: string; labels: string[] }[] = [];
+  for (const c of targets) {
+    const next = computeUpdatedLabels(c.labels, payload);
+    if (next.changed) updates.push({ id: c.id, labels: next.labels });
+  }
+
+  const concurrency = 10;
+  for (let i = 0; i < updates.length; i += concurrency) {
+    await Promise.all(
+      updates.slice(i, i + concurrency).map(u =>
+        updateContact(tableId, u.id, { labels: JSON.stringify(u.labels) }),
+      ),
+    );
+  }
+  return { matched: targets.length, updated: updates.length };
+}
+
 /** Delete a single contact by its D1 _id. */
 export async function deleteContact(tableId: string, contactId: string): Promise<void> {
   const world = worldOf(tableId);
